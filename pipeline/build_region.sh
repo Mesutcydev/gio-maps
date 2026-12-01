@@ -1,11 +1,13 @@
 #!/bin/sh
 # Build one offline region pack into OUT_DIR:
 #   basemap.pmtiles, valhalla_tiles.tar, places.sqlite, pack.json
+#   satellite.pmtiles too, unless the region sets "satellite": false or the step fails (optional)
 #
 # Usage (from the repo root):
 #   pipeline/build_region.sh pipeline/regions/istanbul.json OUT_DIR
 #
 # Needs: curl, osmium (osmium-tool), pmtiles, docker, python3, sudo.
+# Optional for satellite.pmtiles: versatiles (v5.16.0) and timeout (coreutils).
 set -eu
 
 if [ "$#" -ne 2 ]; then
@@ -24,6 +26,8 @@ ID=$(jget id)
 PBF=$(jget pbf)
 CLIP=$(jget clip)          # prints True or False
 MAXZOOM=$(jget maxzoom)
+# "satellite": false skips the imagery (whole countries would be hundreds of MB at z12). Missing means on.
+SATELLITE=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1], encoding="utf-8")).get("satellite", True))' "$REGION_JSON")
 BBOX=$(python3 -c 'import json,sys; print(",".join(map(str, json.load(open(sys.argv[1], encoding="utf-8"))["bbox"])))' "$REGION_JSON")
 VERSION=$(date -u +%Y%m%d)
 echo "== building $ID $VERSION"
@@ -45,6 +49,22 @@ echo "== basemap"
 KEY=$(curl -fsS https://build-metadata.protomaps.dev/builds.json | python3 -c 'import json,sys; print(json.load(sys.stdin)[-1]["key"])')
 echo "protomaps build: $KEY"
 pmtiles extract "https://build.protomaps.com/$KEY" "$OUT/basemap.pmtiles" --bbox="$BBOX" --maxzoom="$MAXZOOM"
+
+# Satellite imagery is optional: any failure here only skips satellite.pmtiles, the pack still builds.
+echo "== satellite imagery (optional)"
+rm -f "$OUT/satellite.pmtiles"
+if [ "$SATELLITE" != True ]; then
+  echo "satellite: off for $ID"
+elif ! command -v versatiles >/dev/null 2>&1; then
+  echo "warning: versatiles is not installed, skipping satellite.pmtiles" >&2
+elif timeout 30m versatiles convert --bbox="$BBOX" --min-zoom=0 --max-zoom=12 \
+    https://download.versatiles.org/satellite-raster/satellite-raster.versatiles "$OUT/satellite.pmtiles" \
+    && [ -f "$OUT/satellite.pmtiles" ]; then
+  echo "satellite: $(wc -c < "$OUT/satellite.pmtiles") bytes"
+else
+  echo "warning: satellite conversion failed, skipping satellite.pmtiles" >&2
+  rm -f "$OUT/satellite.pmtiles" "$OUT/satellite.incomplete.pmtiles" "$OUT/.satellite.pmtiles.tmp"
+fi
 
 echo "== routing tiles"
 mkdir -p "$WORK/valhalla"
@@ -77,20 +97,27 @@ import hashlib, json, os, sys
 region_json, out, version = sys.argv[1:4]
 with open(region_json, encoding="utf-8") as f:
     region = json.load(f)
+names = ["basemap.pmtiles", "valhalla_tiles.tar", "places.sqlite"]
+# Listed only when the satellite step wrote it, so the app never asks for a file that is not there.
+if os.path.exists(os.path.join(out, "satellite.pmtiles")):
+    names.append("satellite.pmtiles")
 files = []
-for name in ("basemap.pmtiles", "valhalla_tiles.tar", "places.sqlite"):
+for name in names:
     path = os.path.join(out, name)
     digest = hashlib.sha256()
     with open(path, "rb") as f:
         for chunk in iter(lambda: f.read(1 << 20), b""):
             digest.update(chunk)
     files.append({"name": name, "bytes": os.path.getsize(path), "sha256": digest.hexdigest()})
+attribution = "© OpenStreetMap contributors"
+if "satellite.pmtiles" in names:
+    attribution += ", Copernicus Sentinel-2, NASA via VersaTiles"
 pack = {
     "id": region["id"],
     "name": region["name"],
     "version": version,
     "bbox": region["bbox"],
-    "attribution": "© OpenStreetMap contributors",
+    "attribution": attribution,
     "files": files,
 }
 with open(os.path.join(out, "pack.json"), "w", encoding="utf-8") as f:

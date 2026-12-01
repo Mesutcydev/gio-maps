@@ -58,6 +58,17 @@ jobs:
           sudo tar -xzf /tmp/go-pmtiles.tar.gz -C /usr/local/bin pmtiles
           pmtiles version
 
+      - name: Install versatiles (optional, for satellite imagery)
+        # Imagery is optional: if this step fails, packs are built without satellite.pmtiles.
+        continue-on-error: true
+        run: |
+          # SHA-256 of versatiles-linux-musl-x86_64.tar.gz from the v5.16.0 release (GitHub asset digest).
+          VT_SHA256=f2c1e68895dd4806109250390fc749a132c0d38da0571ffbb63949e8e0a5ac89
+          curl -fsSL -o /tmp/versatiles.tar.gz https://github.com/versatiles-org/versatiles-rs/releases/download/v5.16.0/versatiles-linux-musl-x86_64.tar.gz
+          echo "$VT_SHA256  /tmp/versatiles.tar.gz" | sha256sum -c -
+          sudo tar -xzf /tmp/versatiles.tar.gz -C /usr/local/bin versatiles
+          versatiles --version
+
       - name: Self-test places
         run: python3 pipeline/places.py --selftest
 
@@ -71,8 +82,11 @@ jobs:
           ID=$(python3 -c 'import json; print(json.load(open("out/pack.json", encoding="utf-8"))["id"])')
           VERSION=$(python3 -c 'import json; print(json.load(open("out/pack.json", encoding="utf-8"))["version"])')
           TAG="$ID-$VERSION"
+          # satellite.pmtiles exists only when the build wrote it (see build_region.sh).
+          EXTRA=""
+          if [ -f out/satellite.pmtiles ]; then EXTRA=out/satellite.pmtiles; fi
           gh release delete "$TAG" --yes --cleanup-tag || true
-          gh release create "$TAG" out/basemap.pmtiles out/valhalla_tiles.tar out/places.sqlite out/pack.json \
+          gh release create "$TAG" out/basemap.pmtiles out/valhalla_tiles.tar out/places.sqlite out/pack.json $EXTRA \
             --title "$ID $VERSION" \
             --notes "Gio offline pack $ID, built $VERSION. Map data © OpenStreetMap contributors (ODbL)."
 
